@@ -113,6 +113,11 @@ struct VerifyHits {
 class Verifier {
     const operations::SelectorOp selector_op_{};
 public:
+    // skydive: layer-granularity barge-in (STRATA_PREEMPT_LAYERS). Solo 1-token windows run eager (uncaptured) and
+    // check the stop flag at every layer boundary; an aborted window commits nothing and advances no position.
+    void set_preempt(const std::atomic<bool>* stop) { preempt_stop_ = stop; preempt_eager_ = stop != nullptr; }
+    int preempt_aborted_at() const { return preempt_aborted_at_; }
+    bool preempt_eager_record(int T, std::string& err);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     void bind_providers(const cuda_provider::DeviceProviders& providers) { providers_ = &providers; }
 #endif
@@ -822,6 +827,10 @@ private:
     bool solo_layer_ar_captured_ = false; ///< true once any solo window graph was captured
     bool solo_layer_ar_active_ = false;   ///< layer_ar_.active at solo graph capture
     uint64_t solo_layer_ar_mask_ = 0;     ///< layer_ar_.mask at solo graph capture
+    bool preempt_eager_ = false;          ///< skydive: STRATA_PREEMPT_LAYERS eager solo windows
+    const std::atomic<bool>* preempt_stop_ = nullptr;
+    int preempt_aborted_at_ = -1;         ///< layer where the eager window stopped (-1: completed)
+    bool recording_capture_ = false;      ///< true while capture() records: the abort checks stay out of capture
     void invalidate_solo_graphs();        ///< destroy cached solo graphs when layer_ar_ schedule changes
     bool device_pcie_fill_solo_ = false;  ///< STRATA_DEVICE_PCIE_FILL=1 solo mode enabled
     bool device_pcie_fill_batch_ = false; ///< STRATA_BATCH_U70=1 batch mode enabled

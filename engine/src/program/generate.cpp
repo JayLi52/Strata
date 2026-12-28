@@ -21642,6 +21642,13 @@ int main(int argc, char** argv) {
             return true;
         };
         sp.should_stop = [&] { return stop_req.load(); };
+        if (std::getenv("STRATA_PREEMPT_LAYERS") != nullptr) {
+            // skydive: layer-granularity barge-in. The eager solo window checks STOP at every layer boundary;
+            // an aborted window commits nothing and the reply ends as a cancel with the prefix untouched.
+            ver.set_preempt(&stop_req);
+            for (int st = 0; st < n_stages; ++st) stage_ver(st).set_preempt(&stop_req);
+            std::fprintf(stderr, "strata preempt: layer-granularity barge-in on (spec off, eager solo windows)\n");
+        }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(&stop_req);   // EXIT (kfd_quiet.hpp): a signal ends the running request like STOP (nothing without the handler)
 #endif
@@ -34991,6 +34998,14 @@ int main(int argc, char** argv) {
                                                   : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 }
                 if (!run_ok || drive.d.failed) {
+                    if (!run_ok && !drive.d.failed && ver.preempt_aborted_at() >= 0) {
+                        // skydive: mid-forward abort — nothing was committed, no position advanced; the next
+                        // request re-prefills from the untouched prefix (the KV of completed tokens stays).
+                        std::fprintf(stderr, "strata preempt: window aborted at layer %d; token discarded\n",
+                                     ver.preempt_aborted_at());
+                        finish = "cancel";
+                        break;
+                    }
                     if (!drive.d.failed && strata::core::shared_kv_is_pool_oom_error(err) &&
                         cudaPeekAtLastError() == cudaSuccess) {
                         if (produced_n == 0) {
@@ -37138,7 +37153,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        const bool use_mtp = !o.mtp.empty();
+        const bool use_mtp = !o.mtp.empty() && std::getenv("STRATA_PREEMPT_LAYERS") == nullptr;   // skydive P1: spec off under preemption
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());

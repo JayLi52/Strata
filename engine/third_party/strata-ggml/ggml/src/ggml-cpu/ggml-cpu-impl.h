@@ -341,7 +341,9 @@ static inline int32x4_t ggml_nvfp4_dot8(const int8x8_t q4_lo, const int8x8_t q8_
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <intrin.h>
-#elif defined(__SSE__) || defined(__SSE3__) || defined(__SSSE3__) || defined(__AVX__) || defined(__F16C__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX512BF16__)
+#elif (defined(__SSE__) || defined(__SSE3__) || defined(__SSSE3__) || defined(__AVX__) || defined(__F16C__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX512BF16__)) && !defined(__CUDACC__)
+// skydive dev-build: nvcc's EDG frontend cannot parse gcc 12's immintrin.h; the CPU vec paths are never
+// instantiated in a .cu translation unit, so skip the header under __CUDACC__.
 #include <immintrin.h>
 #endif
 

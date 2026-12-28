@@ -1680,6 +1680,12 @@ struct Engine {
     __half* x16 = nullptr;
     bool use_graph = true;
     int mtp_d = 0;   // MTP drafts per speculative step (0: none; greedy requests only)
+    // ---- layer-granularity preemption (skydive): STRATA_PREEMPT_LAYERS=1 checks the stop flag at every layer
+    // boundary of a solo decode step; the aborted token is discarded (pos not advanced, GDN/conv not committed).
+    bool preempt_on = false;
+    const std::atomic<bool>* preempt_stop = nullptr;
+    bool decode_ctx = false;   // true only around a solo decode step's process(1)
+    int aborted_at = -1;       // layer index where the last forward stopped (-1: completed)
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
@@ -3037,6 +3043,10 @@ struct Engine {
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
         k_rms<<<T, kThreads, 0, st>>>(x, m->layers[0].attn_norm, h, N, m->eps);   // later layers: from k_moe_out
         for (size_t l = 0; l < m->layers.size(); ++l) {
+            if (preempt_on && decode_ctx && T == 1 && preempt_stop && preempt_stop->load()) {
+                aborted_at = (int) l;
+                return;   // the remaining layers are not launched; the caller discards this token
+            }
             const bool last = l + 1 == m->layers.size();
             layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, last ? m->out_norm : m->layers[l + 1].attn_norm,
                   last ? hmain : h);
@@ -3704,12 +3714,24 @@ struct Engine {
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             chunk_pictures(pos, 1);
             rows_deferred = true;
+            aborted_at = -1;
+            const bool defer = preempt_on && decode_ctx;
             // a prompt cell of a picture request (its rotary position is in the table, its row a picture's) runs eagerly
-            if (mtab_now || map_on) forward(1, pos, 1, false, false);
+            if (mtab_now || map_on) forward(1, pos, 1, false, defer);
+            else if (defer) forward(1, pos, 1, false, true);   // GDN/conv read-only; commit(1) writes the accepted token
             else graph_run(gs().g1, [&] { forward(1, pos, 1, use_graph, false); });
             mtab_now = nullptr;
             map_on = false;
             rows_deferred = false;
+            if (aborted_at >= 0) {
+                // mid-forward abort: drain the launched work, keep pos and the recurrent state untouched; the KV cells
+                // this token wrote at `pos` are overwritten by the next forward at the same position.
+                CK(cudaStreamSynchronize(st));
+                CK(cudaStreamSynchronize(cst));
+                std::fprintf(stderr, "strata preempt: abort at layer %d/%zu\n", aborted_at, m->layers.size());
+                return 0;
+            }
+            if (defer) commit(1);   // the accepted token's GDN/conv state, replayed from the recorded inputs
             CK(cudaMemcpyAsync(hlast, hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             pos += 1;
             after_rows(1);
@@ -4737,6 +4759,7 @@ struct Serve {
     int read_windows = 1;
 
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
+        E.preempt_stop = &stop;   // skydive: the layer-boundary abort checks read this flag
         if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
     }
 
@@ -5178,7 +5201,7 @@ struct Serve {
         // text); sampled ones, and requests beside others, one token at a time
         // (STRATA_Q36_MTP_SAMPLED=1: opt-in toggle allowing sampled requests to utilize MTP speculative drafting)
         static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
-        const bool spec = E.mtp_d > 0 && (!smp.needs_logits() || mtp_sampled) && !adm;
+        const bool spec = E.mtp_d > 0 && !E.preempt_on && (!smp.needs_logits() || mtp_sampled) && !adm;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         int nx = smp.needs_logits() ? -1 : E.greedy();
@@ -5256,7 +5279,10 @@ struct Serve {
             }
             if (E.pos + 1 > E.ctx) break;
             const int32_t one = nx;
-            E.process(&one, 1, [](int64_t) {});
+            E.decode_ctx = true;
+            const int64_t got = E.process(&one, 1, [](int64_t) {});
+            E.decode_ctx = false;
+            if (got == 0) { finish = "cancel"; break; }   // mid-forward abort: the token never entered the session
             ss.live.push_back(nx);
             fix.clear();
             if (!smp.needs_logits()) nx = E.greedy();
@@ -5472,6 +5498,9 @@ int strata::qwen35::run(int argc, char** argv) {
     E.peer_reserve_mib = peer_reserve;
     E.expert_profile = expert_profile;
     E.use_graph = graph;
+    E.preempt_on = std::getenv("STRATA_PREEMPT_LAYERS") != nullptr;   // skydive: layer-granularity barge-in
+    if (E.preempt_on)
+        std::fprintf(stderr, "strata preempt: layer-granularity barge-in on (spec off, GDN commit deferred)\n");
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)

@@ -2385,7 +2385,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
+    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit() && !preempt_eager_;   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -5583,10 +5583,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         for (int grp = 0; grp < G; ++grp) {
 #ifdef STRATA_WITH_LOOP
+            const int64_t al = loop_plan[sidx].layer;
+#else
+            const int64_t al = l;
+#endif
+            // skydive: the eager window stops at the abort flag; the layers from here on are never launched
+            if (preempt_eager_ && !recording_capture_ && T == 1 && !batch_rec_ && al == lb_)
+                std::fprintf(stderr, "strata preempt: eager layer loop enter lb=%d le=%d\n", (int) lb_, (int) le_);
+            if (preempt_eager_ && !recording_capture_ && T == 1 && !batch_rec_ && preempt_stop_ &&
+                preempt_stop_->load()) { preempt_aborted_at_ = (int) al; return true; }
+#ifdef STRATA_WITH_LOOP
             if (!post(sidx, grp)) return false;
+            if (preempt_eager_ && !recording_capture_ && T == 1 && !batch_rec_ && preempt_stop_ &&
+                preempt_stop_->load()) { preempt_aborted_at_ = (int) loop_plan[sidx + 1 < loop_plan.size() ? sidx + 1 : sidx].layer; return true; }
             if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
 #else
             if (!post(l, grp)) return false;
+            if (preempt_eager_ && !recording_capture_ && T == 1 && !batch_rec_ && preempt_stop_ &&
+                preempt_stop_->load()) { preempt_aborted_at_ = (int) (l + 1); return true; }
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
 #endif
         }
@@ -6028,11 +6042,13 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     std::string rerr;
     tree_rec_ = is_tree;
+    recording_capture_ = true;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     const bool ok = record_window(T, cs_, rerr, moe_plan);
 #else
     const bool ok = record_window(T, cs_, rerr);
 #endif
+    recording_capture_ = false;
     tree_rec_ = false;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
@@ -6669,6 +6685,26 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 }
 #endif
 
+// skydive: the eager (uncaptured) solo window of layer-granularity preemption. record_window launches the layers in
+// host order, so its layer loop can stop at the abort flag; run()'s serving loop then drains what was launched.
+bool Verifier::preempt_eager_record(int T, std::string& err) {
+    std::fprintf(stderr, "strata preempt: eager begin T=%d\n", T);
+    std::string rerr;
+    tree_rec_ = false;
+    bool ok;
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+    cuda_provider::WindowPlan moe_plan;
+    if (!prepare_window(T, false, false, moe_plan, err)) return false;
+    ok = record_window(T, cs_, rerr, moe_plan);
+#else
+    ok = record_window(T, cs_, rerr);
+#endif
+    if (!ok && preempt_aborted_at_ < 0) { err = rerr; return false; }
+    if (!ok) std::fprintf(stderr, "strata preempt: eager record stopped: %s (aborted_at=%d)\n", rerr.c_str(), preempt_aborted_at_);
+    std::fprintf(stderr, "strata preempt: eager end ok=%d aborted=%d\n", (int) ok, preempt_aborted_at_);
+    return true;
+}
+
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
     if (ss_ == nullptr || ss_->meta_only) {
@@ -6725,6 +6761,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
+    preempt_aborted_at_ = -1;
     split_logits_materialized_ = false;
     bp_state_.reset_materialized();
 #ifdef STRATA_WITH_LOOP
@@ -6757,13 +6794,25 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre) refresh_ar();
     // Layer splits keep their existing STRATA_SELECT_LONG choice on every stage.
     sel_long_ = select_graph(pos0, T, true);
-    if (!capture(T, err)) return false;
+    // skydive: the preempt solo window is recorded eager at launch time instead of captured: its layer loop is live
+    // host code and can stop at the abort flag. The commit graph is still captured (commit() replays the kept rows).
+    const bool preempt_solo = preempt_eager_ && T == 1 && !has_active_tree() && !chain_overlap();
+    if (!preempt_solo && !capture(T, err)) return false;
     if (has_active_tree()) {
         if (!capture_commit_tree(err)) return false;
     } else {
         if (!capture_commit(err)) return false;
     }
     const bool chain = chain_overlap();
+    // skydive: the eager window is recorded on its own thread: the host must serve the CPU-expert doorbells
+    // while the launches proceed, exactly as the graph launch does (a same-thread record would deadlock in
+    // cuLaunchKernel once the queue fills behind a doorbell the serving loop has not raised yet).
+    struct EagerRec {
+        std::thread th;
+        bool ok = true;
+        std::string err;
+        ~EagerRec() { if (th.joinable()) th.join(); }
+    } eager;
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
         next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
@@ -6897,9 +6946,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
         bp_state_.select_solo(has_active_tree(), ar_off_, sel_long_, T);
-        launch_o.emplace(run_exec, cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
-        const cudaError_t le = launch_o->status();
+        cudaError_t le = cudaSuccess;
+        if (preempt_solo) {
+            eager.th = std::thread([this, T, &eager] { eager.ok = preempt_eager_record(T, eager.err); });
+        } else {
+            launch_o.emplace(run_exec, cs_, device_, threaded_launch,
+                             [this] { (void) release_gpu_waits(5000); });
+            le = launch_o->status();
+        }
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);
             probe_th.join();
@@ -6920,10 +6974,22 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
         bp_state_.select_solo(has_active_tree(), ar_off_, sel_long_, T);
-        const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
+        cudaError_t le = cudaSuccess;
+        if (preempt_solo) {
+            eager.th = std::thread([this, T, &eager] { eager.ok = preempt_eager_record(T, eager.err); });
+        } else {
+            le = cudaGraphLaunch(run_exec, cs_);
+        }
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
+        if (preempt_solo && h_flag_ != nullptr) {
+            // the eager window's first post-stage waits on the launch flag; the graph path raises it in the
+            // all-resident branch before launch, so raise it here too (harmless: the serving loop re-raises per step).
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+            *(volatile uint32_t*) h_flag_ = 1;
+        }
         if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if defined(STRATA_VERIFY_HGL)
         (void) launch_o->query();
@@ -6931,7 +6997,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         (void) cudaStreamQuery(cs_);
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-        if (taps_launch_cb_ && taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && active_tree_ == nullptr && T <= kVerifyMaxT
+        if (!preempt_solo && taps_launch_cb_ && taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && active_tree_ == nullptr && T <= kVerifyMaxT
 #if defined(STRATA_VERIFY_HGL)
             && !threaded_launch
 #endif
@@ -7003,6 +7069,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int64_t l = layer_ar_.active ? layer_ar_.layer_for_step(k, G) : (lb_ + k / G);
 #endif
         const int grp = (int) (k % G);
+        if (preempt_aborted_at_ >= 0 && l >= preempt_aborted_at_) break;   // the abort layer and beyond were never launched
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
         auto last_flush = a;
@@ -7146,6 +7213,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
+    }
+    if (eager.th.joinable()) eager.th.join();
+    if (!eager.ok && preempt_aborted_at_ < 0) { err = eager.err; return false; }
+    if (preempt_aborted_at_ >= 0) {
+        // skydive: only the launched layers ran. Drain them, commit nothing, advance no position; the driver ends
+        // the reply as a cancel and the next request re-prefills from the untouched prefix.
+        (void) cudaStreamSynchronize(cs_);
+        if (copy_used_) { cudaStreamSynchronize(copy_); copy_used_ = false; }
+        err = "preempt: abort at layer " + std::to_string(preempt_aborted_at_);
+        return false;
     }
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {
@@ -7993,7 +8070,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
+    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && !preempt_eager_) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {

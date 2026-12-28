@@ -7,7 +7,10 @@
 // Local port of the approach in https://github.com/Niko1221/Strata/pull/1077 onto main e8ca9af.
 #pragma once
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && !defined(__CUDACC__)
+// nvcc's EDG frontend cannot parse gcc 12's immintrin.h (__builtin_ia32_prefetch); under __CUDACC__ the
+// atomic-fence branch below is used instead: on x86 a seq_cst fence is an mfence, which orders at least
+// what _mm_sfence orders, so the doorbell publication semantics are preserved.
 #include <immintrin.h>
 #define STRATA_X86 1
 // Macros on x86, so the code the compiler sees is exactly the intrinsic that stood there before (the objects of the

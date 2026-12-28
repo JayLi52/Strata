@@ -43,7 +43,24 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifndef __CUDA_ARCH__
 #include <random>
+#else
+// skydive dev-build: gcc 12's <random> pulls xmmintrin.h, whose three-argument __builtin_ia32_prefetch
+// the nvcc EDG frontend does not know in this TU's flag context. The device pass never executes the host
+// selftests below (fused_gr_selftest / rdna_gr_check); a parse-only stand-in keeps them compilable.
+#include <cstdint>
+namespace std {
+struct mt19937 {
+    explicit mt19937(unsigned) {}
+    unsigned operator()() { return 0; }
+};
+template <class T = double> struct normal_distribution {
+    normal_distribution(T, T) {}
+    template <class G> T operator()(G&) { return T(0); }
+};
+}
+#endif
 #include <string>
 #include <unordered_map>
 #include <vector>
