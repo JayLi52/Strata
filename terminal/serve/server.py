@@ -12601,6 +12601,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if os.environ.get("SKYDIVE_WS_CHAT_PORT"):
         from serve.ws_chat import start_ws_chat
         start_ws_chat(svc, int(os.environ["SKYDIVE_WS_CHAT_PORT"]))
+    _sess_port = os.environ.get("SKYDIVE_WS_SESSION_PORT")
+    if _sess_port is None and os.environ.get("SKYDIVE_WS_CHAT_PORT"):
+        _sess_port = "8003"                       # stateful Session Manager alongside ws_chat (0 disables)
+    if _sess_port and int(_sess_port) > 0:
+        from serve.ws_session import start_ws_session
+        start_ws_session(svc, int(_sess_port))
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         # issue #26: reachable from other devices - say at which address, and what can still block it
         ips = [f"[{a.host}]"] if ":" in a.host and a.host != "::" else [] if a.host == "::" else lan_addresses()
