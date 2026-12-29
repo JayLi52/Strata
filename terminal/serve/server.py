@@ -3965,6 +3965,10 @@ class Vision:
         # unload/restart must not close or replace the reader pipe under an active encode.
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        # P0-5 observability: vision feature cache hit/miss counters (keyed by sha256(normalized image)[:32])
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.encode_ms_total = 0.0
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -4458,6 +4462,7 @@ class Vision:
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
+        t_enc = time.monotonic()
         data = self.normalize(source if isinstance(source, bytes) else self.load(source))
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
@@ -4466,6 +4471,9 @@ class Vision:
                                             # invisible to it and every picture would fail until the server is restarted
             if key in self.cache:
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
+                self.cache_hits += 1
+                print(f"[strata-vision] cache hit key={key} tokens={self.cache[key][1]} "
+                      f"hits={self.cache_hits} misses={self.cache_misses}", flush=True)
                 return self.cache[key]
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
@@ -4492,6 +4500,11 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
+            self.cache_misses += 1
+            enc_ms = (time.monotonic() - t_enc) * 1000.0
+            self.encode_ms_total += enc_ms
+            print(f"[strata-vision] cache miss key={key} tokens={self.cache[key][1]} "
+                  f"encode_ms={enc_ms:.1f} hits={self.cache_hits} misses={self.cache_misses}", flush=True)
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
@@ -12585,6 +12598,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
           f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
           f"{', API key required' if svc.api_key else ''})", flush=True)
     print(f"       open http://{here}:{bound_port}/ in a browser to chat; close this window to stop the model", flush=True)
+    if os.environ.get("SKYDIVE_WS_CHAT_PORT"):
+        from serve.ws_chat import start_ws_chat
+        start_ws_chat(svc, int(os.environ["SKYDIVE_WS_CHAT_PORT"]))
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         # issue #26: reachable from other devices - say at which address, and what can still block it
         ips = [f"[{a.host}]"] if ":" in a.host and a.host != "::" else [] if a.host == "::" else lan_addresses()
